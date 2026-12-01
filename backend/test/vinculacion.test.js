@@ -51,7 +51,7 @@ before(async () => {
 });
 beforeEach(async () => {
   // Exclusivamente instancia en memoria o esquema aleatorio NUEVO de la base de pruebas.
-  await db.exec("TRUNCATE vinculaciones_puesto, autorizaciones_puesto, computadoras, administradores RESTART IDENTITY;");
+  await db.exec("TRUNCATE sesiones_votacion_puesto, vinculaciones_puesto, autorizaciones_puesto, computadoras, administradores RESTART IDENTITY;");
   await db.query("INSERT INTO administradores (usuario,password_hash) VALUES ('admin-fixture','no-es-una-clave-real')");
   await db.query("INSERT INTO computadoras (identificador,nombre,grado) VALUES ('PC-01','Aula A',3),('PC-02','Aula B',3)");
   admin = jwt.sign({ rol: "administrador", usuario: "admin-fixture", version_token: 0 }, secret, { issuer: JWT_ISSUER, audience: JWT_AUDIENCE, subject: "1", expiresIn: 3600 });
@@ -211,6 +211,7 @@ test("límite de intentos de vinculación devuelve 429", async () => {
 test("Secure es obligatorio por defecto y no se confía en X-Forwarded-Proto sin configurar proxy", async () => {
   assert.equal(configurarPuesto().secure, true);
   assert.throws(() => configurarPuesto({ PUESTO_COOKIE_SECURE: "false", NODE_ENV: "production" }));
+  assert.throws(() => configurarPuesto({ MODO_LAN: "true", NODE_ENV: "production" }));
   await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   server = createApp({ pool, jwtSecret: secret }).listen(0, "127.0.0.1");
   await once(server, "listening"); url = `http://127.0.0.1:${server.address().port}`;

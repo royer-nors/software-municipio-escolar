@@ -1,7 +1,10 @@
 const express = require("express");
 const cors = require("cors");
+const fs = require("node:fs");
+const path = require("node:path");
 const { configurarRed } = require("./config/red");
 const { configurarPuesto } = require("./config/puesto");
+const { createVotacionPuestoRouter } = require("./routes/votacion-puesto.routes");
 const { createVinculacionRepository } = require("./repositories/vinculacion.repository");
 const { createVinculacionService } = require("./services/vinculacion.service");
 const { createVinculacionAdminRouter, createPuestoRouter } = require("./routes/vinculacion.routes");
@@ -39,9 +42,18 @@ const { createCandidaturasRouter } = require("./routes/candidaturas.routes");
 const { createBorradoDatosRepository } = require("./repositories/borrado-datos.repository");
 const { createBorradoDatosService } = require("./services/borrado-datos.service");
 const { createBorradoDatosRouter } = require("./routes/borrado-datos.routes");
+const { createConsultoresResultadosRepository } = require("./repositories/consultores-resultados.repository");
+const { createConsultoresResultadosService } = require("./services/consultores-resultados.service");
+const { createConsultoresResultadosRouter } = require("./routes/consultores-resultados.routes");
+const { createInicializacionRouter } = require("./routes/inicializacion.routes");
+const { createEstadoSesionPuestoRouter } = require("./routes/estado-sesion-puesto.routes");
+const { directorioPoolPGlite } = require("./config/db-pglite");
+const { createHash } = require("node:crypto");
 
-function createApp({ pool, jwtSecret, limitesAcceso, imagenesStorage = createImagenesStorage(), red = configurarRed(), puesto = configurarPuesto() }) {
+function createApp({ pool, jwtSecret, limitesAcceso, modoInstalador = false, imagenesStorage = createImagenesStorage(), red = configurarRed(), puesto = configurarPuesto() }) {
   const app = express();
+  const directorio = modoInstalador && directorioPoolPGlite(pool);
+  const reinicioInstalador = directorio ? { tipo: "pglite-instalador", almacenamiento: createHash("sha256").update(directorio).digest("hex") } : undefined;
   if (puesto.proxyLoopback) app.set("trust proxy", "loopback");
   const administradorRepository = createAdministradorRepository(pool);
   const authService = createAuthService({ administradorRepository, jwtSecret });
@@ -55,7 +67,7 @@ function createApp({ pool, jwtSecret, limitesAcceso, imagenesStorage = createIma
   });
   app.use((req, res, next) => {
     const origen = req.get("Origin");
-    if (origen !== undefined && !red.origenes.includes(origen) && !(origen === "null" && red.permitirOrigenNull)) {
+    if (origen !== undefined && !(red.origenPermitido?.(origen) ?? red.origenes.includes(origen)) && !(origen === "null" && red.permitirOrigenNull)) {
       return res.status(403).json({ mensaje: "Origen no autorizado." });
     }
     return next();
@@ -64,9 +76,12 @@ function createApp({ pool, jwtSecret, limitesAcceso, imagenesStorage = createIma
     origin: (origen, callback) => callback(null, origen ?? false),
     credentials: req.path.startsWith("/api/puesto/"),
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Puesto-CSRF"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Puesto-CSRF", "X-Borrado-CSRF", "X-Consultor-CSRF", "X-Padron-CSRF"],
   })));
   app.use(express.json({ limit: "10kb" }));
+  app.use(["/api/auth/estudiante", "/api/listas", "/api/votos"], (req, res) => {
+    res.set("Cache-Control", "no-store").status(401).json({ mensaje: "Utiliza la pantalla del puesto vinculado para votar.", codigo: "RUTA_REEMPLAZADA" });
+  });
   app.get("/api/archivos/:nombre", (req, res) => {
     if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\.webp$/.test(req.params.nombre)) return res.sendStatus(404);
     res.set({ "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "default-src 'none'; sandbox", "Content-Type": "image/webp" });
@@ -90,6 +105,7 @@ function createApp({ pool, jwtSecret, limitesAcceso, imagenesStorage = createIma
     }
   });
   app.use("/api/auth", createAuthRouter({ authService, estudianteAuthService, administradoresService, autenticarAdministrador, limitesAcceso }));
+  app.use("/api/instalacion", createInicializacionRouter(pool));
   app.use("/api/administradores", createUsuariosRouter({ service: administradoresService, autenticarAdministrador, entidad: "administrador" }));
   app.use("/api/estudiantes", createUsuariosRouter({ service: estudiantesService, autenticarAdministrador, entidad: "estudiante" }));
   app.use("/api/computadoras", createComputadorasRouter({
@@ -98,18 +114,23 @@ function createApp({ pool, jwtSecret, limitesAcceso, imagenesStorage = createIma
   const vinculacionService = createVinculacionService(createVinculacionRepository(pool));
   app.use("/api/computadoras", createVinculacionAdminRouter({ service: vinculacionService, autenticarAdministrador }));
   app.use("/api/puesto", createPuestoRouter({ service: vinculacionService, red, config: puesto, limite: limitesAcceso?.vinculacion }));
+  app.use("/api/puesto", createVotacionPuestoRouter({ pool, jwtSecret, red, config: puesto, limite: limitesAcceso?.estudiante }));
+  app.use("/api/puesto", createEstadoSesionPuestoRouter({ pool, jwtSecret, red, config: puesto }));
   app.use("/api/borrado-datos", createBorradoDatosRouter({
-    service: createBorradoDatosService(createBorradoDatosRepository(pool), administradorRepository), autenticarAdministrador,
+    service: createBorradoDatosService(createBorradoDatosRepository(pool), administradorRepository, process.env, reinicioInstalador), autenticarAdministrador, red,
   }));
   const resultadosService = createResultadosService(createResultadosRepository(pool));
   app.use("/api/resultados", createResultadosRouter({ resultadosService, autenticarAdministrador }));
+  app.use("/api/consultores", createConsultoresResultadosRouter({
+    service: createConsultoresResultadosService(createConsultoresResultadosRepository(pool), jwtSecret), autenticarAdministrador, red,
+  }));
   const listasService = createListasService(createListasRepository(pool));
   const autenticarEstudiante = createAutenticacionEstudianteMiddleware(jwtSecret);
   app.use("/api/listas", createListasRouter({ listasService, autenticarEstudiante }));
   const votosService = createVotosService(createVotosRepository(pool));
   app.use("/api/votos", createVotosRouter({ votosService, autenticarEstudiante }));
   const padronService = createPadronService(createPadronRepository(pool));
-  app.use("/api/padron", createPadronRouter({ padronService, autenticarAdministrador }));
+  app.use("/api/padron", createPadronRouter({ padronService, autenticarAdministrador, red }));
   app.use(
   "/api/votacion/configuracion",
   createVotacionConfiguracionRouter({
@@ -117,6 +138,20 @@ function createApp({ pool, jwtSecret, limitesAcceso, imagenesStorage = createIma
     autenticarAdministrador,
   })
 );
+  const frontendDist = process.env.FRONTEND_DIST;
+  if (frontendDist) {
+    const directorioFrontend = path.isAbsolute(frontendDist) ? frontendDist : path.join(__dirname, frontendDist);
+    if (fs.existsSync(directorioFrontend)) {
+      const servirEstaticos = express.static(directorioFrontend);
+      app.use((req, res, next) => req.path === "/api" || req.path.startsWith("/api/") ? next() : servirEstaticos(req, res, next));
+      app.use((req, res, next) => {
+        if (req.method !== "GET" || req.path === "/api" || req.path.startsWith("/api/")) return next();
+        res.sendFile(path.join(directorioFrontend, "index.html"), error => {
+          if (error && !res.headersSent) next(error);
+        });
+      });
+    }
+  }
   app.use((error, req, res, next) => {
     if (error.type === "entity.parse.failed" || error.type === "entity.too.large") {
       return res.status(error.status).json({ mensaje: "El cuerpo de la solicitud no es válido." });
